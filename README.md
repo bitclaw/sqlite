@@ -21,6 +21,7 @@ High-performance SQLite optimization package for multi-app SaaS deployments.
 |--------|---------|
 | `@bitclaw/sqlite/pool` | Worker thread pool for concurrent SQLite operations |
 | `@bitclaw/sqlite/connection` | Single connection with optimized PRAGMAs |
+| `@bitclaw/sqlite/tenant-db` | One SQLite database per tenant, opened on demand, idle ones closed; each gets a 2 MB page cache (`cache_size = -2000`, since 2.5.0) to keep many open DBs small |
 | `@bitclaw/sqlite/json-cache` | File-based JSON cache with TTL |
 | `@bitclaw/sqlite/write-mutex` | Promise-based per-resource write mutex |
 | `@bitclaw/sqlite/retry` | Exponential backoff retry for SQLITE_BUSY errors |

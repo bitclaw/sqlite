@@ -49,7 +49,12 @@ const applyPragmas = (db: Database, dbPath: string): void => {
     setWalModeWithRetry(db);
   }
   db.run('PRAGMA synchronous = NORMAL');
-  db.run('PRAGMA cache_size = -20000'); // 20MB
+  // 2MB page cache, down from 20MB (2026-12-03). A tenant DB whose pages
+  // were all written keeps them cached while it stays open: 6.3MB of
+  // anonymous memory per open DB at 20MB against 2.5MB at 2MB, on a CX23
+  // with 5MB user DBs. Light use measured no slower (warpkit
+  // docs/warpkit/performance.md, "Large user databases on a CX23").
+  db.run('PRAGMA cache_size = -2000');
   db.run('PRAGMA temp_store = MEMORY');
   db.run('PRAGMA mmap_size = 268435456'); // 256MB
   db.run('PRAGMA foreign_keys = ON');

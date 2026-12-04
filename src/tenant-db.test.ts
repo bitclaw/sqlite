@@ -90,7 +90,7 @@ describe('createTenantDbManager', () => {
       ).timeout;
       expect(journalMode).toBe('wal');
       expect(sync).toBe(1); // NORMAL = 1
-      expect(cacheSize).toBe(-20000);
+      expect(cacheSize).toBe(-2000);
       expect(mmapSize).toBe(268435456);
       expect(busyTimeout).toBe(10000);
       manager.closeAll();
