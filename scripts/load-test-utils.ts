@@ -14,6 +14,9 @@
  *     bun run packages/sqlite/scripts/load-test-utils.ts --url http://localhost:3001
  */
 
+import { isIP, isIPv6 } from 'node:net';
+import { checkServerIdentity, type PeerCertificate } from 'node:tls';
+
 /* ------------------------------------------------------------------
  * Types
  * ------------------------------------------------------------------ */
@@ -43,6 +46,14 @@ export type LoadTestConfig = {
    * caller (a job timeout, a lost lease, Ctrl-C).
    */
   signal?: AbortSignal;
+  /**
+   * Optional: an IP address to connect to instead of resolving baseUrl's
+   * host. Host and the TLS name stay baseUrl's host, and the certificate is
+   * still checked against it. Redirects are not followed, since the next
+   * hop would be resolved again. Use it to send the run to an address the
+   * caller has already checked, so DNS rebinding cannot move it.
+   */
+  connectTo?: string;
 };
 
 export type EndpointConfig = {
@@ -161,6 +172,58 @@ export function percentile(sorted: number[], p: number): number {
 }
 
 /* ------------------------------------------------------------------
+ * Pinned address
+ * ------------------------------------------------------------------ */
+export type PinnedRequest = {
+  /** The URL with its host replaced by the address. */
+  url: string;
+  /** Headers to add last: Host is the original host. */
+  headers: Record<string, string>;
+  /** fetch options: the TLS name and the certificate check. */
+  init: {
+    redirect?: 'manual';
+    tls?: {
+      serverName: string;
+      checkServerIdentity: (
+        host: string,
+        cert: PeerCertificate
+      ) => Error | undefined;
+    };
+  };
+};
+
+/**
+ * A request for `url` sent to `connectTo` (an IP address) as `url`'s host.
+ * With no `connectTo`, the URL unchanged and nothing added.
+ */
+export function pinRequest(url: string, connectTo?: string): PinnedRequest {
+  if (!connectTo) return { url, headers: {}, init: {} };
+  if (!isIP(connectTo)) {
+    throw new Error(`connectTo must be an IP address, got ${connectTo}`);
+  }
+  const parsed = new URL(url);
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '');
+  const pinned = new URL(url);
+  pinned.hostname = isIPv6(connectTo) ? `[${connectTo}]` : connectTo;
+  return {
+    url: pinned.toString(),
+    headers: { Host: parsed.host },
+    init: {
+      redirect: 'manual',
+      ...(parsed.protocol === 'https:'
+        ? {
+            tls: {
+              serverName: hostname,
+              checkServerIdentity: (_host: string, cert: PeerCertificate) =>
+                checkServerIdentity(hostname, cert)
+            }
+          }
+        : {})
+    }
+  };
+}
+
+/* ------------------------------------------------------------------
  * Single request measurement
  * ------------------------------------------------------------------ */
 export async function measureResponseTime(
@@ -169,11 +232,13 @@ export async function measureResponseTime(
   body?: string,
   headers?: Record<string, string>,
   signal?: AbortSignal,
-  check: ResponseCheck = {}
+  check: ResponseCheck = {},
+  connectTo?: string
 ): Promise<RequestResult> {
   const start = performance.now();
+  const pinned = pinRequest(url, connectTo);
   try {
-    const response = await fetch(url, {
+    const response = await fetch(pinned.url, {
       method,
       signal,
       redirect: check.failOnRedirect ? 'manual' : 'follow',
@@ -181,8 +246,10 @@ export async function measureResponseTime(
       headers: {
         Accept: 'text/html,application/json',
         'User-Agent': 'sqlite-saas-load-test/1.0',
-        ...headers
-      }
+        ...headers,
+        ...pinned.headers
+      },
+      ...pinned.init
     });
     const responseBody = await response.text();
     const latencyMs = performance.now() - start;
@@ -218,7 +285,8 @@ async function workerLoop(
   endTs: number,
   results: RequestResult[],
   signal?: AbortSignal,
-  check: ResponseCheck = {}
+  check: ResponseCheck = {},
+  connectTo?: string
 ): Promise<void> {
   while (performance.now() < endTs && !signal?.aborted) {
     const result = await measureResponseTime(
@@ -227,7 +295,8 @@ async function workerLoop(
       body,
       headers,
       signal,
-      check
+      check,
+      connectTo
     );
     if (signal?.aborted) return;
     results.push(result);
@@ -243,7 +312,8 @@ async function runScenario(
   concurrency: number,
   durationSec: number,
   warmupRequests: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  connectTo?: string
 ): Promise<ScenarioResult> {
   const hasPathPool = endpoint.pathPool && endpoint.pathPool.length > 0;
   const url = `${baseUrl}${endpoint.path}`;
@@ -271,7 +341,8 @@ async function runScenario(
           endpoint.body,
           warmupHeaders,
           signal,
-          check
+          check,
+          connectTo
         )
     );
     await Promise.allSettled(warmups);
@@ -297,7 +368,8 @@ async function runScenario(
       endTs,
       results,
       signal,
-      check
+      check,
+      connectTo
     );
   });
   await Promise.allSettled(workers);
@@ -441,7 +513,8 @@ export async function runLoadTest(
             concurrency,
             config.durationSec,
             warmup,
-            config.signal
+            config.signal,
+            config.connectTo
           )
         );
       }

@@ -13,6 +13,8 @@
  *   Or run directly for a quick test:
  *     bun run packages/sqlite/scripts/load-test-utils.ts --url http://localhost:3001
  */
+import { isIP, isIPv6 } from 'node:net';
+import { checkServerIdentity } from 'node:tls';
 /* ------------------------------------------------------------------
  * Percentile calculation (reused from benchmark.ts)
  * ------------------------------------------------------------------ */
@@ -28,13 +30,44 @@ export function percentile(sorted, p) {
         return loVal;
     return loVal + (hiVal - loVal) * (idx - lo);
 }
+/**
+ * A request for `url` sent to `connectTo` (an IP address) as `url`'s host.
+ * With no `connectTo`, the URL unchanged and nothing added.
+ */
+export function pinRequest(url, connectTo) {
+    if (!connectTo)
+        return { url, headers: {}, init: {} };
+    if (!isIP(connectTo)) {
+        throw new Error(`connectTo must be an IP address, got ${connectTo}`);
+    }
+    const parsed = new URL(url);
+    const hostname = parsed.hostname.replace(/^\[|\]$/g, '');
+    const pinned = new URL(url);
+    pinned.hostname = isIPv6(connectTo) ? `[${connectTo}]` : connectTo;
+    return {
+        url: pinned.toString(),
+        headers: { Host: parsed.host },
+        init: {
+            redirect: 'manual',
+            ...(parsed.protocol === 'https:'
+                ? {
+                    tls: {
+                        serverName: hostname,
+                        checkServerIdentity: (_host, cert) => checkServerIdentity(hostname, cert)
+                    }
+                }
+                : {})
+        }
+    };
+}
 /* ------------------------------------------------------------------
  * Single request measurement
  * ------------------------------------------------------------------ */
-export async function measureResponseTime(url, method = 'GET', body, headers, signal, check = {}) {
+export async function measureResponseTime(url, method = 'GET', body, headers, signal, check = {}, connectTo) {
     const start = performance.now();
+    const pinned = pinRequest(url, connectTo);
     try {
-        const response = await fetch(url, {
+        const response = await fetch(pinned.url, {
             method,
             signal,
             redirect: check.failOnRedirect ? 'manual' : 'follow',
@@ -42,8 +75,10 @@ export async function measureResponseTime(url, method = 'GET', body, headers, si
             headers: {
                 Accept: 'text/html,application/json',
                 'User-Agent': 'sqlite-saas-load-test/1.0',
-                ...headers
-            }
+                ...headers,
+                ...pinned.headers
+            },
+            ...pinned.init
         });
         const responseBody = await response.text();
         const latencyMs = performance.now() - start;
@@ -69,9 +104,9 @@ export async function measureResponseTime(url, method = 'GET', body, headers, si
 /* ------------------------------------------------------------------
  * Worker loop for sustained load
  * ------------------------------------------------------------------ */
-async function workerLoop(url, method, body, headers, endTs, results, signal, check = {}) {
+async function workerLoop(url, method, body, headers, endTs, results, signal, check = {}, connectTo) {
     while (performance.now() < endTs && !signal?.aborted) {
-        const result = await measureResponseTime(url, method, body, headers, signal, check);
+        const result = await measureResponseTime(url, method, body, headers, signal, check, connectTo);
         if (signal?.aborted)
             return;
         results.push(result);
@@ -80,7 +115,7 @@ async function workerLoop(url, method, body, headers, endTs, results, signal, ch
 /* ------------------------------------------------------------------
  * Run a single scenario (one endpoint at one concurrency level)
  * ------------------------------------------------------------------ */
-async function runScenario(baseUrl, endpoint, concurrency, durationSec, warmupRequests, signal) {
+async function runScenario(baseUrl, endpoint, concurrency, durationSec, warmupRequests, signal, connectTo) {
     const hasPathPool = endpoint.pathPool && endpoint.pathPool.length > 0;
     const url = `${baseUrl}${endpoint.path}`;
     const urlFor = (path) => `${baseUrl}${path}`;
@@ -96,7 +131,7 @@ async function runScenario(baseUrl, endpoint, concurrency, durationSec, warmupRe
         const warmupHeaders = endpoint.cookiePool && endpoint.cookiePool.length > 0
             ? { ...endpoint.headers, Cookie: endpoint.cookiePool[0] }
             : endpoint.headers;
-        const warmups = Array.from({ length: Math.min(warmupRequests, concurrency) }, () => measureResponseTime(warmupUrl, method, endpoint.body, warmupHeaders, signal, check));
+        const warmups = Array.from({ length: Math.min(warmupRequests, concurrency) }, () => measureResponseTime(warmupUrl, method, endpoint.body, warmupHeaders, signal, check, connectTo));
         await Promise.allSettled(warmups);
     }
     // Measurement phase
@@ -109,7 +144,7 @@ async function runScenario(baseUrl, endpoint, concurrency, durationSec, warmupRe
         const headers = endpoint.cookiePool && endpoint.cookiePool.length > 0
             ? { ...endpoint.headers, Cookie: endpoint.cookiePool[i % endpoint.cookiePool.length] }
             : endpoint.headers;
-        return workerLoop(workerUrl, method, endpoint.body, headers, endTs, results, signal, check);
+        return workerLoop(workerUrl, method, endpoint.body, headers, endTs, results, signal, check, connectTo);
     });
     await Promise.allSettled(workers);
     // Calculate metrics
@@ -223,7 +258,7 @@ export async function runLoadTest(config) {
             const runs = [];
             for (let i = 0; i < repeat; i++) {
                 config.signal?.throwIfAborted();
-                runs.push(await runScenario(config.baseUrl, endpoint, concurrency, config.durationSec, warmup, config.signal));
+                runs.push(await runScenario(config.baseUrl, endpoint, concurrency, config.durationSec, warmup, config.signal, config.connectTo));
             }
             scenarios.push(aggregateRuns(runs));
         }

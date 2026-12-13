@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import {
   formatResults,
   measureResponseTime,
+  pinRequest,
   type LoadTestResults,
   runLoadTest,
   type ScenarioResult
@@ -249,5 +250,92 @@ describe('measureResponseTime checks', () => {
     const real = await measureResponseTime(`${base}/page`, 'GET', undefined, undefined, undefined, check);
     expect(limited.success).toBe(false);
     expect(real.success).toBe(true);
+  });
+});
+
+describe('connectTo', () => {
+  const hosts: string[] = [];
+  const server = Bun.serve({
+    port: 0,
+    hostname: '127.0.0.1',
+    fetch(req) {
+      hosts.push(req.headers.get('host') ?? '');
+      const path = new URL(req.url).pathname;
+      if (path === '/private') return Response.redirect('/login', 307);
+      return new Response('<h1>Analytics</h1>');
+    }
+  });
+  afterAll(() => server.stop(true));
+
+  test('a name that does not resolve is reached at the given address, as its own Host', async () => {
+    hosts.length = 0;
+    const r = await measureResponseTime(
+      `http://app.invalid:${server.port}/page`,
+      'GET',
+      undefined,
+      undefined,
+      undefined,
+      {},
+      '127.0.0.1'
+    );
+    expect(r.statusCode).toBe(200);
+    expect(r.success).toBe(true);
+    expect(hosts).toEqual([`app.invalid:${server.port}`]);
+  });
+
+  test('runLoadTest sends every request to connectTo', async () => {
+    hosts.length = 0;
+    const results = await runLoadTest({
+      baseUrl: `http://app.invalid:${server.port}`,
+      endpoints: [{ path: '/page' }],
+      concurrencyLevels: [2],
+      durationSec: 0.2,
+      warmupRequests: 0,
+      connectTo: '127.0.0.1'
+    });
+    expect(results.scenarios[0]!.failCount).toBe(0);
+    expect(results.scenarios[0]!.successCount).toBeGreaterThan(0);
+  });
+
+  test('a redirect is not followed, since its target would be resolved again', async () => {
+    const r = await measureResponseTime(
+      `http://app.invalid:${server.port}/private`,
+      'GET',
+      undefined,
+      undefined,
+      undefined,
+      {},
+      '127.0.0.1'
+    );
+    expect(r.statusCode).toBe(307);
+  });
+
+  test('https keeps the TLS name and checks the certificate against the original host', () => {
+    const pinned = pinRequest('https://app.example.com/a?b=1', '203.0.113.7');
+    expect(pinned.url).toBe('https://203.0.113.7/a?b=1');
+    expect(pinned.headers).toEqual({ Host: 'app.example.com' });
+    const tls = pinned.init.tls!;
+    expect(tls.serverName).toBe('app.example.com');
+    const cert = (name: string) =>
+      ({ subject: { CN: name }, subjectaltname: `DNS:${name}` }) as never;
+    expect(tls.checkServerIdentity('203.0.113.7', cert('app.example.com'))).toBeUndefined();
+    expect(tls.checkServerIdentity('203.0.113.7', cert('evil.example.net'))).toBeInstanceOf(Error);
+  });
+
+  test('an IPv6 address is bracketed, and a name is refused', () => {
+    expect(pinRequest('https://app.example.com:8443/', '2001:db8::1').url).toBe(
+      'https://[2001:db8::1]:8443/'
+    );
+    expect(() => pinRequest('https://app.example.com/', 'other.example.com')).toThrow(
+      'connectTo must be an IP address'
+    );
+  });
+
+  test('no connectTo leaves the request unchanged', () => {
+    expect(pinRequest('https://app.example.com/')).toEqual({
+      url: 'https://app.example.com/',
+      headers: {},
+      init: {}
+    });
   });
 });

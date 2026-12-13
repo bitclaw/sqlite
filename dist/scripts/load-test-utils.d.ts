@@ -13,6 +13,7 @@
  *   Or run directly for a quick test:
  *     bun run packages/sqlite/scripts/load-test-utils.ts --url http://localhost:3001
  */
+import { type PeerCertificate } from 'node:tls';
 export type LoadTestConfig = {
     /** Base URL of the application (e.g., http://localhost:3001) */
     baseUrl: string;
@@ -39,6 +40,14 @@ export type LoadTestConfig = {
      * caller (a job timeout, a lost lease, Ctrl-C).
      */
     signal?: AbortSignal;
+    /**
+     * Optional: an IP address to connect to instead of resolving baseUrl's
+     * host. Host and the TLS name stay baseUrl's host, and the certificate is
+     * still checked against it. Redirects are not followed, since the next
+     * hop would be resolved again. Use it to send the run to an address the
+     * caller has already checked, so DNS rebinding cannot move it.
+     */
+    connectTo?: string;
 };
 export type EndpointConfig = {
     /** Path relative to baseUrl (e.g., '/healthcheck') */
@@ -131,7 +140,26 @@ export type LoadTestResults = {
     scenarios: ScenarioResult[];
 };
 export declare function percentile(sorted: number[], p: number): number;
-export declare function measureResponseTime(url: string, method?: string, body?: string, headers?: Record<string, string>, signal?: AbortSignal, check?: ResponseCheck): Promise<RequestResult>;
+export type PinnedRequest = {
+    /** The URL with its host replaced by the address. */
+    url: string;
+    /** Headers to add last: Host is the original host. */
+    headers: Record<string, string>;
+    /** fetch options: the TLS name and the certificate check. */
+    init: {
+        redirect?: 'manual';
+        tls?: {
+            serverName: string;
+            checkServerIdentity: (host: string, cert: PeerCertificate) => Error | undefined;
+        };
+    };
+};
+/**
+ * A request for `url` sent to `connectTo` (an IP address) as `url`'s host.
+ * With no `connectTo`, the URL unchanged and nothing added.
+ */
+export declare function pinRequest(url: string, connectTo?: string): PinnedRequest;
+export declare function measureResponseTime(url: string, method?: string, body?: string, headers?: Record<string, string>, signal?: AbortSignal, check?: ResponseCheck, connectTo?: string): Promise<RequestResult>;
 export declare function runLoadTest(config: LoadTestConfig): Promise<LoadTestResults>;
 export declare function formatResults(results: LoadTestResults): string;
 //# sourceMappingURL=load-test-utils.d.ts.map
